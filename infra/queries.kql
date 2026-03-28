@@ -1,0 +1,39 @@
+// ── sample KQL queries for dashboarding (Grafana / Power BI) ──
+
+// 1. latest optimization result
+OptimizationResults
+| top 1 by RunTimestamp desc
+| project RunTimestamp, SolarMW, WindMW, BaseloadMW, DeliveryRatio, CurtailmentPct
+
+// 2. hourly production heatmap (month × hour-of-day)
+HourlyTelemetry
+| summarize AvgProduction = avg(ProductionMWh) by Month = monthofyear(Timestamp), Hour = hourofday(Timestamp)
+| order by Month asc, Hour asc
+
+// 3. daily capacity factor trend
+HourlyTelemetry
+| summarize DailyCF = avg(CapacityFactor) by Day = bin(Timestamp, 1d), AssetType
+| render timechart
+
+// 4. data quality over time
+DataQuality
+| project RunTimestamp, SolarCF, WindCF, PearsonR, NegativesClamped, NaNsInterpolated
+| order by RunTimestamp desc
+
+// 5. seasonal capacity factor comparison
+HourlyTelemetry
+| extend Season = case(
+    monthofyear(Timestamp) in (12, 1, 2), "Winter",
+    monthofyear(Timestamp) in (3, 4, 5), "Spring",
+    monthofyear(Timestamp) in (6, 7, 8), "Summer",
+    "Autumn")
+| summarize AvgCF = avg(CapacityFactor) by Season, AssetType
+| render barchart
+
+// 6. hours below baseload per month (operational risk)
+let latest_bl = toscalar(OptimizationResults | top 1 by RunTimestamp desc | project BaseloadMW);
+HourlyTelemetry
+| summarize TotalProduction = sum(ProductionMWh) by Timestamp
+| where TotalProduction < latest_bl
+| summarize HoursBelowBL = count() by Month = monthofyear(Timestamp)
+| order by Month asc

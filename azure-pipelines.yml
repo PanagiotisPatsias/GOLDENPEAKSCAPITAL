@@ -1,0 +1,105 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: "ubuntu-latest"
+
+variables:
+  pythonVersion: "3.11"
+  adxCluster: "https://baseload-adx.westeurope.kusto.windows.net"
+  adxDatabase: "energy_analytics"
+  blobAccount: "baseloaddata"
+  acrLoginServer: "baseloadacr.azurecr.io"
+  acrServiceConnection: "goldenpeak-acr-connection"
+
+stages:
+  # ── stage 1: test ──
+  - stage: Test
+    displayName: "Run tests & data quality"
+    jobs:
+      - job: UnitTests
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(pythonVersion)"
+
+          - script: |
+              pip install -e ".[dev]"
+            displayName: "Install dependencies"
+
+          - script: |
+              pytest tests/ -v --tb=short
+            displayName: "Run pytest (28 tests)"
+
+  # ── stage 2: build container ──
+  - stage: Build
+    displayName: "Build & push container"
+    dependsOn: Test
+    jobs:
+      - job: DockerBuild
+        steps:
+          - task: Docker@2
+            inputs:
+              command: buildAndPush
+              containerRegistry: "$(acrServiceConnection)"
+              repository: "goldenpeaks/baseload-optimizer"
+              dockerfile: "Dockerfile"
+              tags: |
+                $(Build.BuildId)
+                latest
+
+  # ── stage 3: run optimization ──
+  - stage: Run
+    displayName: "Run optimization"
+    dependsOn: Build
+    jobs:
+      - job: Optimize
+        steps:
+          - script: |
+              docker run --rm \
+                -v $(Pipeline.Workspace)/s:/data \
+                -v $(Pipeline.Workspace)/s/output:/app/output \
+                $(acrLoginServer)/goldenpeaks/baseload-optimizer:latest \
+                --solar /data/Solar.CSV \
+                --wind /data/Wind.xlsx \
+                --max-curtailment 0.10 \
+                --report
+            displayName: "Run baseload optimization"
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: "$(Pipeline.Workspace)/output"
+              artifactName: "optimization-results"
+            displayName: "Publish results as artifact"
+
+  # ── stage 4: ingest to azure ──
+  - stage: Ingest
+    displayName: "Ingest to Azure (Blob + ADX)"
+    dependsOn: Run
+    jobs:
+      - job: AzureIngest
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(pythonVersion)"
+
+          - script: |
+              pip install azure-kusto-data azure-kusto-ingest azure-storage-blob azure-identity
+            displayName: "Install Azure SDK"
+
+          - task: AzureCLI@2
+            inputs:
+              azureSubscription: "goldenpeak-service-connection"
+              scriptType: "bash"
+              scriptLocation: "inlineScript"
+              inlineScript: |
+                export ADX_CLUSTER_URI=$(adxCluster)
+                export ADX_DATABASE=$(adxDatabase)
+                export BLOB_ACCOUNT=$(blobAccount)
+                python src/azure_ingest.py \
+                  --solar $(Pipeline.Workspace)/s/Solar.CSV \
+                  --wind $(Pipeline.Workspace)/s/Wind.xlsx \
+                  --report $(Pipeline.Workspace)/s/output/report.json
+            displayName: "Upload to Blob + Ingest to ADX"
